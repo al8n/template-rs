@@ -35,6 +35,13 @@ import tempfile
 from typing import Any
 
 CALLGRIND_METRICS = ("Ir", "Dr", "Dw", "D1mr", "DLmr", "Bc", "Bcm")
+# Exact execution counters must be strictly monotonic as k grows from k1 to k2.
+MONOTONIC_METRICS = ("Ir", "Dr", "Dw", "Bc")
+# Simulated cache/branch miss counters can show small teardown-state aliasing
+# between k1 and k2 when a case has ~0 misses/iter; allow bounded slack and
+# reject larger drops as corrupted dumps.
+SIMULATED_MISS_METRICS = ("D1mr", "DLmr", "Bcm")
+MISS_MONOTONIC_SLACK = 256
 ALLOC_METRICS = ("alloc_count", "alloc_bytes", "peak_bytes")
 
 # Fixed cache geometry ensures reproducible D1mr/DLmr on both x86_64 and aarch64
@@ -179,14 +186,26 @@ def diff_two_point(
             f"non-positive Ir growth for `{side}` `{case}`: "
             f"Ir({k1})={totals_k1['Ir']}, Ir({k2})={totals_k2['Ir']}"
         )
-    for ev in CALLGRIND_METRICS:
+    for ev in MONOTONIC_METRICS:
         if totals_k2[ev] < totals_k1[ev]:
             raise IcountError(
                 f"non-monotonic {ev} for `{side}` `{case}`: "
                 f"{ev}({k1})={totals_k1[ev]}, {ev}({k2})={totals_k2[ev]}"
             )
+    for ev in SIMULATED_MISS_METRICS:
+        if totals_k2[ev] + MISS_MONOTONIC_SLACK < totals_k1[ev]:
+            raise IcountError(
+                f"non-monotonic {ev} beyond teardown slack ({MISS_MONOTONIC_SLACK}) "
+                f"for `{side}` `{case}`: {ev}({k1})={totals_k1[ev]}, {ev}({k2})={totals_k2[ev]}"
+            )
     span = float(k2 - k1)
-    return {ev: (totals_k2[ev] - totals_k1[ev]) / span for ev in CALLGRIND_METRICS}
+    out: dict[str, float] = {}
+    for ev in CALLGRIND_METRICS:
+        delta = totals_k2[ev] - totals_k1[ev]
+        if ev in SIMULATED_MISS_METRICS and delta < 0:
+            delta = 0
+        out[ev] = delta / span
+    return out
 
 
 def parse_alloc_json(text: str, context: str) -> dict[str, dict[str, int]]:
@@ -1106,6 +1125,36 @@ def selftest() -> int:
             expect("non-monotonic k2 < k1 fails", False, "unexpectedly succeeded")
         except IcountError as err:
             expect("non-monotonic k2 < k1 fails", "non-positive" in str(err), str(err))
+
+        # Exact execution counter (Bc) drop of even 1 fails.
+        bc_drop = dict(parsed2, Bc=parsed1["Bc"] - 1)
+        try:
+            diff_two_point("head", "c", 100, 200, parsed1, bc_drop)
+            expect("exact execution counter Bc drop fails", False, "unexpectedly succeeded")
+        except IcountError as err:
+            expect("exact execution counter Bc drop fails", "non-monotonic Bc" in str(err), str(err))
+
+        # Small simulated branch-mispredict teardown alias clamps cleanly to 0.0.
+        bcm_alias = dict(parsed2, Bcm=parsed1["Bcm"] - 13)
+        diff_alias = diff_two_point("head", "c", 100, 200, parsed1, bcm_alias)
+        expect("small Bcm teardown alias clamps to 0.0", diff_alias["Bcm"] == 0.0, str(diff_alias))
+
+        # Large simulated miss drop past slack still fails loudly.
+        bcm_corrupt = dict(parsed2, Bcm=max(0, parsed1["Bcm"] - MISS_MONOTONIC_SLACK - 50))
+        if parsed1["Bcm"] > MISS_MONOTONIC_SLACK:
+            try:
+                diff_two_point("head", "c", 100, 200, parsed1, bcm_corrupt)
+                expect("large Bcm drop past slack fails", False, "unexpectedly succeeded")
+            except IcountError as err:
+                expect("large Bcm drop past slack fails", "beyond teardown slack" in str(err), str(err))
+        else:
+            high_bcm_k1 = dict(parsed1, Bcm=5000, Bc=6000)
+            high_bcm_k2 = dict(parsed2, Bcm=4500, Bc=20000)
+            try:
+                diff_two_point("head", "c", 100, 200, high_bcm_k1, high_bcm_k2)
+                expect("large Bcm drop past slack fails", False, "unexpectedly succeeded")
+            except IcountError as err:
+                expect("large Bcm drop past slack fails", "beyond teardown slack" in str(err), str(err))
 
         # Alloc JSON valid + refusal checks.
         valid_alloc = parse_alloc_json(

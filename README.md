@@ -38,10 +38,12 @@ does not imply `alloc`, and all four combinations are valid builds.
 
 A crate skeleton, and the CI/CD that the author's crates run, ready to be renamed.
 
-- **The crate.** `Cargo.toml` with the feature tiers above, `[lints]`, the docs.rs metadata and a
-  criterion bench. `src/lib.rs` is the house crate root with one item in each tier, so that every
-  tier builds and tests something; its unit tests live in a file of their own, `src/tests.rs`. The
-  placeholders `tests/foo.rs`, `examples/foo.rs` and `benches/foo.rs` are there to be replaced.
+- **The crate.** `Cargo.toml` with the feature tiers above, `[lints]`, the docs.rs metadata, a
+  criterion bench (`benches/foo.rs`), and a deterministic instruction/allocation driver
+  (`benches/icount.rs`). `src/lib.rs` is the house crate root with one item in each tier, so that
+  every tier builds and tests something; its unit tests live in a file of their own, `src/tests.rs`.
+  The placeholders `tests/foo.rs`, `examples/foo.rs`, `benches/foo.rs`, and `benches/icount.rs` are
+  there to be replaced.
 - **The merge gate.** `ci.yml` runs on Linux only, so that its verdict arrives in tens of minutes.
   Every slower lane is a workflow of its own, and each can be paused alone.
 - **The release.** A tag `vX.Y.Z` publishes through crates.io trusted publishing, with no token
@@ -55,7 +57,7 @@ A crate skeleton, and the CI/CD that the author's crates run, ready to be rename
 | `ci.yml` | The merge gate, Linux only: rustfmt; clippy for each feature; build and test for every feature combination; a bare-metal `no_std` build; the MSRV; docs with `-D warnings` and the docs.rs configuration; cross builds for 15 targets; the address sanitizer; `cargo publish --dry-run`; the changelog structure | No |
 | `macos.yml`, `windows.yml` | clippy, build and test on those hosts | Yes: their runners queue for hours. The release asks for them |
 | `miri-tb.yml`, `miri-sb.yml` | Miri under Tree Borrows and under Stacked Borrows, on six Linux targets | Yes: Miri is slow. The release asks for them |
-| `perf.yml` | The criterion bench, run once as a smoke check | Yes |
+| `perf.yml` | Cross-platform bench smoke + script self-tests, dual-arch deterministic Valgrind Callgrind (`Ir`/`Dr`/`Dw`/`D1mr`/`DLmr`/`Bc`/`Bcm`) + zero-noise allocation gate, dual-arch same-runner ABBA Criterion A/B (with optional A/A control & disassembly), and opt-in 5-platform dispatch matrix (`ci/bench/`) | Yes |
 | `coverage.yml` | cargo-llvm-cov, uploaded to codecov | Yes |
 | `deny.yml` | cargo-deny against `deny.toml`: advisories, bans, licenses and sources, weekly as well | Yes: it is never required, and the release does not ask for it |
 | `release.yml` | The release, described below | No |
@@ -68,7 +70,8 @@ A crate skeleton, and the CI/CD that the author's crates run, ready to be rename
 2. **Rename it.** `git grep -n 'template[-_]rs'` lists every place the name appears:
    - `Cargo.toml`: `name`, `repository`, `homepage`, `documentation`, `description`, `keywords` and
      `categories`;
-   - the crate is called `template_rs` in `tests/foo.rs`, `examples/foo.rs` and `benches/foo.rs`;
+   - the crate is called `template_rs` in `tests/foo.rs`, `examples/foo.rs`, `benches/foo.rs` and
+     `benches/icount.rs`;
    - this README: the title, the badges and the links;
    - `.github/workflows/loc.yml`: the file name in the gist.
 
@@ -84,10 +87,10 @@ A crate skeleton, and the CI/CD that the author's crates run, ready to be rename
    - `allow` in `deny.toml`: the licenses the crate's dependencies may have. It lists the template's
      own and the one criterion's tree needs; add what your dependencies need.
    - Delete what the crate has no use for, together with its row in the table above. With no
-     benches that is `perf.yml`, `benches/`, the `[[bench]]` entry and the `criterion`
-     dev-dependency. With no wish for Miri it is `miri-tb.yml`, `miri-sb.yml` and `ci/miri_*.sh`,
-     and their names in `REQUIRED_WORKFLOWS`. Without codecov it is `coverage.yml`, `.codecov.yml`
-     and the badge. Without cargo-deny it is `deny.yml` and `deny.toml`.
+     benches that is `perf.yml`, `ci/bench/`, `benches/`, the `[[bench]]` entries and the
+     `criterion` dev-dependency. With no wish for Miri it is `miri-tb.yml`, `miri-sb.yml` and
+     `ci/miri_*.sh`, and their names in `REQUIRED_WORKFLOWS`. Without codecov it is `coverage.yml`,
+     `.codecov.yml` and the badge. Without cargo-deny it is `deny.yml` and `deny.toml`.
 4. **Add the secrets**, both optional. `CODECOV_TOKEN` lets `coverage.yml` upload; without it the
    report is still measured and the job says that it was discarded. `loc.yml` needs a gist: create
    one, put its id in the workflow, and add a personal access token with the gist scope as the

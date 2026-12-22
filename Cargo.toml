@@ -43,6 +43,11 @@ path = "benches/foo.rs"
 name = "foo"
 harness = false
 
+[[bench]]
+path = "benches/icount.rs"
+name = "icount"
+harness = false
+
 [profile.bench]
 opt-level = 3
 debug = false

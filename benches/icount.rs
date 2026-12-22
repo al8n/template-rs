@@ -242,6 +242,10 @@ fn check_alloc_cases() {
   let _ = measure_alloc(|| 0);
 
   for case in CASES {
+    // Warm up one-time fixtures (e.g. OnceLock/LazyLock) and allocator caches before counting.
+    for _ in 0..WARMUP_ITERS {
+      black_box((case.run)());
+    }
     let (sum1, stats1) = measure_alloc(case.run);
     let (sum2, stats2) = measure_alloc(case.run);
     if sum1 != sum2 || sum1 == 0 {
@@ -297,6 +301,9 @@ fn emit_alloc_json(selected: Option<&str>) {
   println!("{{");
   println!("  \"cases\": {{");
   for (idx, case) in targets.iter().enumerate() {
+    for _ in 0..WARMUP_ITERS {
+      black_box((case.run)());
+    }
     let (_, stats) = measure_alloc(case.run);
     let comma = if idx + 1 < targets.len() { "," } else { "" };
     println!(

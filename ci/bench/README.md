@@ -37,9 +37,13 @@ pipeline for Rust repositories.
 ## Adapting to a Downstream Crate
 
 1. Copy `.github/workflows/perf.yml`, `ci/bench/`, and `benches/icount.rs` into your repository.
-2. Declare the `icount` bench target in `Cargo.toml`:
+2. Declare the `icount` bench target (and optionally `[lib] bench = false` so bare `cargo bench`
+   skips libtest) in `Cargo.toml`:
 
    ```toml
+   [lib]
+   bench = false
+
    [[bench]]
    path = "benches/icount.rs"
    name = "icount"
@@ -55,7 +59,7 @@ pipeline for Rust repositories.
    - `<case> <iters>`: warm up allocator bins, run `<iters>` iterations, and print
      `<case> <iters_zero_padded> <checksum_hex>`
 4. Configure optional environment variables in `.github/workflows/perf.yml` if needed:
-   - `ICOUNT_PACKAGE` / `AB_PACKAGE`: target package name in a Cargo workspace
+   - `BENCH_PACKAGE`: target package name in a Cargo workspace (applies to `bench-check`, `icount`, `ab`, and `matrix-dispatch`; `ICOUNT_PACKAGE` / `AB_PACKAGE` override individually)
    - `ICOUNT_K1` / `ICOUNT_K2`: Callgrind iteration pair (defaults: `100` / `200`)
    - `ICOUNT_MAX_IR_REGRESSION_PCT`: max allowed `Ir` regression % (default: `2.0`)
    - `ICOUNT_MAX_ALLOC_COUNT_DELTA`: max allowed allocation count increase (default: `0`)

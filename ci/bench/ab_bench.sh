@@ -39,7 +39,7 @@ rounds="${AB_ROUNDS:-2}"
 filter="${AB_FILTER:-}"
 explicit_benches="${AB_BENCHES:-}"
 exclude_benches="${AB_EXCLUDE_BENCHES:-icount}"
-pkg="${AB_PACKAGE:-}"
+pkg="${AB_PACKAGE:-${BENCH_PACKAGE:-}}"
 control="${AB_CONTROL:-false}"
 disasm="${AB_DISASM:-false}"
 self_mode="false"
@@ -213,11 +213,12 @@ is_excluded_bench() {
 }
 
 discover_benches() {
-  local tree="$1" out_file="$2" meta_json="$work/meta-$(basename "$tree").json"
+  local tree="$1" out_file="$2" map_file="$3" meta_json="$work/meta-$(basename "$tree").json"
   cargo metadata --no-deps --format-version 1 --manifest-path "$tree/Cargo.toml" >"$meta_json"
   : >"$out_file"
-  local b
-  while IFS= read -r b; do
+  : >"$map_file"
+  local owner b
+  while IFS=$'\t' read -r owner b; do
     [ -n "$b" ] || continue
     if [ -n "$explicit_benches" ]; then
       local wanted found=0
@@ -233,12 +234,14 @@ discover_benches() {
         continue
       fi
     fi
+    printf '%s\t%s\n' "$owner" "$b" >>"$map_file"
     printf '%s\n' "$b" >>"$out_file"
-  done < <(cargo_json "$meta_json" benches "$pkg" | LC_ALL=C sort -u)
+  done < <(cargo_json "$meta_json" bench_pkgs "$pkg" | LC_ALL=C sort -u)
+  LC_ALL=C sort -u "$out_file" -o "$out_file"
 }
 
-discover_benches "$base_tree" "$work/benches-base"
-discover_benches "$head_tree" "$work/benches-head"
+discover_benches "$base_tree" "$work/benches-base" "$work/bench-map-base"
+discover_benches "$head_tree" "$work/benches-head" "$work/bench-map-head"
 
 common=()
 while IFS= read -r line; do
@@ -297,20 +300,7 @@ fi
 build_side() {
   local side_name="$1" tree="$2" target_dir="$3"
   shift 3
-  local cmd=(cargo bench --locked --target "$host_triple")
-  if [ -n "$pkg" ]; then
-    cmd+=(-p "$pkg")
-  fi
-  if [ -n "$cargo_features" ]; then
-    # Word-split intentionally so callers may pass e.g. `--all-features` or `--features foo`.
-    # shellcheck disable=SC2206
-    cmd+=($cargo_features)
-  fi
-  local b
-  for b in "$@"; do
-    cmd+=(--bench "$b")
-  done
-  cmd+=(--no-run --message-format=json-render-diagnostics)
+  local map_file="$work/bench-map-${side_name}"
 
   local side_flags="$scoped_flags"
   local remap_src="$tree"
@@ -322,19 +312,75 @@ build_side() {
     *) side_flags="${side_flags:+$side_flags }--remap-path-prefix=${remap_src}=/src" ;;
   esac
 
-  local status=0
-  (
-    cd "$tree"
-    env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
-      "${triple_var}=${side_flags}" \
-      CARGO_TARGET_DIR="$target_dir" \
-      CARGO_INCREMENTAL=0 \
-      "${cmd[@]}"
-  ) >"$work/build-${side_name}.jsonl" 2>"$work/build-${side_name}.log" || status=$?
-  cat "$work/build-${side_name}.log"
-  if [ "$status" -ne 0 ]; then
-    exit "$status"
+  # Group selected benches by owning package so workspace members build cleanly with `-p <pkg>`.
+  local owners=() owner b matched
+  while IFS=$'\t' read -r owner b; do
+    [ -n "$owner" ] || continue
+    matched=0
+    local wanted
+    for wanted in "$@"; do
+      if [ "$b" = "$wanted" ]; then
+        matched=1
+        break
+      fi
+    done
+    [ "$matched" -eq 1 ] || continue
+    local seen=0 existing
+    for existing in "${owners[@]+"${owners[@]}"}"; do
+      if [ "$existing" = "$owner" ]; then
+        seen=1
+        break
+      fi
+    done
+    if [ "$seen" -eq 0 ]; then
+      owners+=("$owner")
+    fi
+  done <"$map_file"
+
+  if [ "${#owners[@]}" -eq 0 ]; then
+    echo "::error::failed to resolve owning package(s) for ${side_name} benches: $*" >&2
+    exit 1
   fi
+
+  : >"$work/build-${side_name}.jsonl"
+  : >"$work/build-${side_name}.log"
+
+  for owner in "${owners[@]}"; do
+    local cmd=(cargo bench --locked -p "$owner" --target "$host_triple")
+    if [ -n "$cargo_features" ]; then
+      # Word-split intentionally so callers may pass e.g. `--all-features` or `--features foo`.
+      # shellcheck disable=SC2206
+      cmd+=($cargo_features)
+    fi
+    local pkg_benches=0
+    while IFS=$'\t' read -r row_owner b; do
+      [ "$row_owner" = "$owner" ] || continue
+      for wanted in "$@"; do
+        if [ "$b" = "$wanted" ]; then
+          cmd+=(--bench "$b")
+          pkg_benches=$((pkg_benches + 1))
+          break
+        fi
+      done
+    done <"$map_file"
+    [ "$pkg_benches" -gt 0 ] || continue
+    cmd+=(--no-run --message-format=json-render-diagnostics)
+
+    local status=0
+    (
+      cd "$tree"
+      env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
+        "${triple_var}=${side_flags}" \
+        CARGO_TARGET_DIR="$target_dir" \
+        CARGO_INCREMENTAL=0 \
+        "${cmd[@]}"
+    ) >>"$work/build-${side_name}.jsonl" 2>>"$work/build-${side_name}.log" || status=$?
+    if [ "$status" -ne 0 ]; then
+      cat "$work/build-${side_name}.log"
+      exit "$status"
+    fi
+  done
+  cat "$work/build-${side_name}.log"
 }
 
 lookup_exe() {
@@ -366,14 +412,16 @@ record_timed_side() {
 }
 
 run_criterion_exe() {
-  local exe="$1" baseline="$2"
+  local bench_name="$1" exe="$2" baseline="$3"
+  local bench_home="$criterion_home/$bench_name"
+  mkdir -p "$bench_home"
   local args=(--bench)
   if [ -n "$filter" ]; then
     args+=("$filter")
   fi
   # shellcheck disable=SC2206
   args+=($criterion_args_str --save-baseline "$baseline")
-  MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' CRITERION_HOME="$criterion_home" "$exe" "${args[@]}"
+  MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' CRITERION_HOME="$bench_home" "$exe" "${args[@]}"
 }
 
 echo "ab_bench: mode=${mode} self=${self_mode} control=${control} disasm=${disasm} rounds=${rounds}"
@@ -398,7 +446,7 @@ if [ "$mode" = "head-only" ]; then
     head_exe="$(lookup_exe head "$bench")"
     for round in $(seq 1 "$rounds"); do
       echo "::group::${bench} head round ${round}/${rounds}"
-      run_criterion_exe "$head_exe" "head_r${round}"
+      run_criterion_exe "$bench" "$head_exe" "head_r${round}"
       echo "::endgroup::"
     done
   done
@@ -420,9 +468,9 @@ else
       if [ "$control" = "true" ]; then
         # base -> head1 -> head2 in fresh processes so A/A captures same-job noise beside A/B.
         echo "::group::${bench} round ${round}/${rounds} (base -> head1 -> head2)"
-        run_criterion_exe "$base_exe" "base_r${round}"
-        run_criterion_exe "$head_exe" "head1_r${round}"
-        run_criterion_exe "$head_exe" "head2_r${round}"
+        run_criterion_exe "$bench" "$base_exe" "base_r${round}"
+        run_criterion_exe "$bench" "$head_exe" "head1_r${round}"
+        run_criterion_exe "$bench" "$head_exe" "head2_r${round}"
         echo "::endgroup::"
       else
         if [ $(((bench_idx + round) % 2)) -eq 1 ]; then
@@ -433,9 +481,9 @@ else
         for side in "${order[@]}"; do
           echo "::group::${bench} ${side} round ${round}/${rounds}"
           if [ "$side" = "base" ]; then
-            run_criterion_exe "$base_exe" "base_r${round}"
+            run_criterion_exe "$bench" "$base_exe" "base_r${round}"
           else
-            run_criterion_exe "$head_exe" "head_r${round}"
+            run_criterion_exe "$bench" "$head_exe" "head_r${round}"
           fi
           echo "::endgroup::"
         done

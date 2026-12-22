@@ -324,6 +324,11 @@ def evaluate_ab(
     }
 
 
+def md_escape(text: str) -> str:
+    """Escape GFM table delimiters and normalize newlines."""
+    return text.replace("\r", " ").replace("\n", " ").replace("|", "\\|")
+
+
 def render_markdown(result: dict[str, Any], heading_level: str = "##") -> str:
     mode = result["mode"]
     rounds = result["rounds"]
@@ -345,13 +350,13 @@ def render_markdown(result: dict[str, Any], heading_level: str = "##") -> str:
             lines += ["", "| benchmark | head (median) | min..max |", "|---|---:|---:|"]
             for row in rows:
                 lines.append(
-                    f"| `{row['id']}` | {duration(row['head_ns'])} | "
+                    f"| `{md_escape(row['id'])}` | {duration(row['head_ns'])} | "
                     f"{duration(row['head_min_ns'])} .. {duration(row['head_max_ns'])} |"
                 )
         else:
             lines += ["", "| benchmark | head |", "|---|---:|"]
             for row in rows:
-                lines.append(f"| `{row['id']}` | {duration(row['head_ns'])} |")
+                lines.append(f"| `{md_escape(row['id'])}` | {duration(row['head_ns'])} |")
         return "\n".join(lines) + "\n"
 
     summary = result["summary"]
@@ -412,7 +417,7 @@ def render_markdown(result: dict[str, Any], heading_level: str = "##") -> str:
                 f"**{row['verdict']}**" if row["verdict"] == "moved" else row["verdict"]
             )
             lines.append(
-                f"| `{row['id']}` | {duration(row['base_ns'])} | {duration(row['head_ns'])} | "
+                f"| `{md_escape(row['id'])}` | {duration(row['base_ns'])} | {duration(row['head_ns'])} | "
                 f"{duration(row['head2_ns'])} | {row['ab_change_pct']:+.1f}% | "
                 f"±{row['aa_band_pct']:.1f}% | {verdict_cell} | {ab_r} | {aa_r} |"
             )
@@ -425,7 +430,7 @@ def render_markdown(result: dict[str, Any], heading_level: str = "##") -> str:
         for row in rows:
             rr = ", ".join(f"{r:.3f}" for r in row["round_ratios"])
             lines.append(
-                f"| `{row['id']}` | {duration(row['base_ns'])} | {duration(row['head_ns'])} | "
+                f"| `{md_escape(row['id'])}` | {duration(row['base_ns'])} | {duration(row['head_ns'])} | "
                 f"{row['ratio']:.3f} | {row['ratio'] - 1.0:+.1%} | {rr} |"
             )
     else:
@@ -436,7 +441,7 @@ def render_markdown(result: dict[str, Any], heading_level: str = "##") -> str:
         ]
         for row in rows:
             lines.append(
-                f"| `{row['id']}` | {duration(row['base_ns'])} | {duration(row['head_ns'])} | "
+                f"| `{md_escape(row['id'])}` | {duration(row['base_ns'])} | {duration(row['head_ns'])} | "
                 f"{row['ratio']:.3f} | {row['ratio'] - 1.0:+.1%} |"
             )
     return "\n".join(lines) + "\n"
@@ -811,6 +816,24 @@ def selftest() -> int:
             ]
         )
         expect("corrupt estimates.json fails", code == 1 and "cannot read" in out, out)
+        # 10. Pipe characters inside benchmark full_id are escaped for GFM tables.
+        root_pipe = make_tree(
+            [("base_r1", "g/a_b", "g/a|b", 100.0), ("head_r1", "g/a_b", "g/a|b", 100.0)]
+        )
+        roots.append(root_pipe)
+        code, out = run_cli(
+            [
+                "--criterion-home",
+                root_pipe,
+                "--base-rev",
+                "b" * 12,
+                "--head-rev",
+                "h" * 12,
+                "--rounds",
+                "1",
+            ]
+        )
+        expect("pipe in full_id is escaped in GFM table", code == 0 and "`g/a\\|b`" in out, out)
     finally:
         for r in roots:
             shutil.rmtree(r, ignore_errors=True)

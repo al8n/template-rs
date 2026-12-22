@@ -34,19 +34,25 @@ if [ -n "$base_input" ]; then
     git rev-parse --verify "refs/remotes/origin/${base_input}^{commit}"
   else
     fetch_spec="${base_input#origin/}"
-    git fetch --no-tags origin "$fetch_spec" >&2
+    case "$fetch_spec" in
+      '' | -* | +*)
+        echo "::error::invalid fetch refspec derived from base revision: '$base_input'" >&2
+        exit 2
+        ;;
+    esac
+    git fetch --no-tags origin -- "$fetch_spec" >&2
     git rev-parse --verify "FETCH_HEAD^{commit}"
   fi
 else
   case "$base_ref" in
-    '' | -* | *[!A-Za-z0-9._/@^~{}+-]*)
+    '' | -* | +* | *[!A-Za-z0-9._/@^~{}+-]*)
       echo "::error::invalid base branch ref: '$base_ref'" >&2
       exit 2
       ;;
   esac
 
   if ! git rev-parse --verify --quiet "refs/remotes/origin/${base_ref}^{commit}" >/dev/null 2>&1; then
-    git fetch --no-tags origin "refs/heads/${base_ref}:refs/remotes/origin/${base_ref}" >&2
+    git fetch --no-tags origin -- "refs/heads/${base_ref}:refs/remotes/origin/${base_ref}" >&2
   fi
   git merge-base HEAD "refs/remotes/origin/${base_ref}"
 fi

@@ -85,6 +85,8 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
   PYTHONDONTWRITEBYTECODE: 1
+  # Optional package selector for Cargo workspaces (applies to bench-check, icount, ab, matrix).
+  BENCH_PACKAGE: ''
   # Configurable deterministic icount gate policy (see `ci/bench/README.md`).
   ICOUNT_MAX_IR_REGRESSION_PCT: '2.0'
   ICOUNT_MAX_ALLOC_COUNT_DELTA: '0'
@@ -116,6 +118,10 @@ jobs:
           set -euo pipefail
           bash -n ci/bench/resolve_base_rev.sh ci/bench/cargo_artifacts.sh ci/bench/ab_bench.sh
           bash ci/bench/cargo_artifacts.sh --selftest
+          if bash ci/bench/resolve_base_rev.sh 'origin/--all' >/dev/null 2>&1; then
+            echo "::error::resolve_base_rev.sh failed to reject flag-like origin/--all"
+            exit 1
+          fi
           pyc="$(git ls-files '*.pyc' '*__pycache__*')"
           if [ -n "$pyc" ]; then
             echo "::error::tracked Python bytecode found: $pyc"
@@ -145,15 +151,29 @@ jobs:
       - name: Install Rust
         run: rustup update stable --no-self-update && rustup default stable
 
-      # `--all-features` prevents Cargo from silently skipping benches with `required-features`.
+      # `--all-features` prevents Cargo from silently skipping benches with `required-features`,
+      # and `--benches` avoids compiling/running unit tests on crates without `[lib] bench = false`.
       - name: Compile all benchmarks
         run: |
           set -euo pipefail
-          cargo bench --all-features --benches --no-run --message-format=json-render-diagnostics \
+          pkg="${BENCH_PACKAGE:-${ICOUNT_PACKAGE:-${AB_PACKAGE:-}}}"
+          pkg_args=()
+          if [ -n "$pkg" ]; then
+            pkg_args=(-p "$pkg")
+          fi
+          cargo bench "${pkg_args[@]+"${pkg_args[@]}"}" --all-features --benches --no-run \
+            --message-format=json-render-diagnostics \
             > "$RUNNER_TEMP/bench-build.jsonl"
 
       - name: Run Criterion smoke test
-        run: cargo bench --all-features -- --test
+        run: |
+          set -euo pipefail
+          pkg="${BENCH_PACKAGE:-${AB_PACKAGE:-${ICOUNT_PACKAGE:-}}}"
+          pkg_args=()
+          if [ -n "$pkg" ]; then
+            pkg_args=(-p "$pkg")
+          fi
+          cargo bench "${pkg_args[@]+"${pkg_args[@]}"}" --all-features --benches -- --test
 
       - name: Verify icount harness (--list, --check, --alloc --check)
         run: |
@@ -330,6 +350,26 @@ jobs:
             echo "::error::disasm must be 'true' or 'false' (got: '$DISASM_INPUT')"
             exit 1
           fi
+          case "$FILTER_INPUT" in
+            -* | *$'\n'* | *$'\r'*)
+              echo "::error::filter must be single-line and must not start with '-'"
+              exit 1
+              ;;
+          esac
+          if [ "$CONTROL_INPUT" != "true" ] && [ "$CONTROL_INPUT" != "false" ]; then
+            echo "::error::control must be 'true' or 'false' (got: '$CONTROL_INPUT')"
+            exit 1
+          fi
+          if [ "$DISASM_INPUT" != "true" ] && [ "$DISASM_INPUT" != "false" ]; then
+            echo "::error::disasm must be 'true' or 'false' (got: '$DISASM_INPUT')"
+            exit 1
+          fi
+          case "$FILTER_INPUT" in
+            -* | *$'\n'* | *$'\r'*)
+              echo "::error::filter must be single-line and must not start with '-'"
+              exit 1
+              ;;
+          esac
 
           if [ "$EVENT_NAME" = "pull_request" ]; then
             base_rev="$(bash ci/bench/resolve_base_rev.sh "" "$BASE_REF")"
@@ -341,7 +381,7 @@ jobs:
           head_rev="$(git rev-parse HEAD)"
 
           lscpu_out="$(lscpu 2>/dev/null || true)"
-          cpu="$(printf '%s\n' "$lscpu_out" | awk -F: '/^Model name:/ && !found {sub(/^[ \t]+/, "", $2); print $2; found=1}')"
+          cpu="$(printf '%s\n' "$lscpu_out" | awk -F: '/^Model name:/ && !found {sub(/^[ \t]+/, "", $2); print $2; found=1}' | tr '\r\n' '  ' | xargs || true)"
           if [ -z "$cpu" ] || [ "$cpu" = "-" ]; then
             cpu="$(uname -m)"
           fi
@@ -501,6 +541,20 @@ jobs:
             echo "::error::rounds must be a positive integer (got: '$ROUNDS_INPUT')"
             exit 1
           fi
+          if [ "$CONTROL_INPUT" != "true" ] && [ "$CONTROL_INPUT" != "false" ]; then
+            echo "::error::control must be 'true' or 'false' (got: '$CONTROL_INPUT')"
+            exit 1
+          fi
+          if [ "$DISASM_INPUT" != "true" ] && [ "$DISASM_INPUT" != "false" ]; then
+            echo "::error::disasm must be 'true' or 'false' (got: '$DISASM_INPUT')"
+            exit 1
+          fi
+          case "$FILTER_INPUT" in
+            -* | *$'\n'* | *$'\r'*)
+              echo "::error::filter must be single-line and must not start with '-'"
+              exit 1
+              ;;
+          esac
           if [ -n "$BASE_INPUT" ]; then
             base_rev="$(bash ci/bench/resolve_base_rev.sh "$BASE_INPUT" main)"
           else

@@ -40,6 +40,7 @@ _cj_jq_exe='fromjson? | select(.reason == "compiler-artifact" and .target.name =
 _cj_jq_pid='fromjson? | select(.reason == "compiler-artifact" and .target.name == $name and any(.target.kind[]; . == "bench")) | .package_id'
 _cj_jq_cfgs='[split("\n")[] | fromjson?] as $m | ($m | map(select(.reason == "compiler-artifact" and .target.name == $name and any(.target.kind[]; . == "bench"))) | (first | .package_id)) as $pid | $m[] | select(.reason == "build-script-executed" and .package_id == $pid) | "msg", (.cfgs[]? | "cfg:" + .)'
 _cj_jq_benches='.packages[] | select($pkg == "" or .name == $pkg) | .targets[] | select((.kind | index("bench")) != null) | .name'
+_cj_jq_bench_pkgs='.packages[] | select($pkg == "" or .name == $pkg) | .name as $p | .targets[] | select((.kind | index("bench")) != null) | "\($p)\t\(.name)"'
 
 _cj_py_query() {
   local py="$1" file="$2" mode="$3" arg="${4:-}"
@@ -49,7 +50,7 @@ import sys
 
 path, mode, arg = sys.argv[1], sys.argv[2], sys.argv[3]
 
-if mode == "benches":
+if mode in ("benches", "bench_pkgs"):
     with open(path, encoding="utf-8", errors="replace") as handle:
         meta = json.load(handle)
     for pkg in meta.get("packages") or []:
@@ -57,7 +58,10 @@ if mode == "benches":
             continue
         for target in pkg.get("targets") or []:
             if "bench" in (target.get("kind") or []):
-                print(target["name"])
+                if mode == "bench_pkgs":
+                    print(f"{pkg['name']}\t{target['name']}")
+                else:
+                    print(target["name"])
     sys.exit(0)
 
 def messages():
@@ -109,6 +113,7 @@ cargo_json() {
       pid) out=$(jq -rR --arg name "$arg" "$_cj_jq_pid" "$file") || return $? ;;
       cfgs) out=$(jq -rRs --arg name "$arg" "$_cj_jq_cfgs" "$file") || return $? ;;
       benches) out=$(jq -r --arg pkg "$arg" "$_cj_jq_benches" "$file") || return $? ;;
+      bench_pkgs) out=$(jq -r --arg pkg "$arg" "$_cj_jq_bench_pkgs" "$file") || return $? ;;
       *)
         echo "cargo_json: unknown mode $mode" >&2
         return 2
@@ -184,7 +189,7 @@ timed_collect() {
       break
     fi
   done
-  for f in "$stem.map" "$dir/$name"*.map "./$(basename "$stem").map"; do
+  for f in "$stem.map" "$dir/$name"*.map "$root/$(basename "$stem").map" "./$(basename "$stem").map"; do
     if [ -f "$f" ]; then
       cp "$f" "$out/$name.map"
       break
@@ -281,11 +286,16 @@ EOF
   got=$(cargo_json "$dir/meta.json" benches template-rs | sort | tr '\n' ' ')
   [ "$got" = "foo icount " ] || { echo "selftest: benches mismatch: '$got'" >&2; return 1; }
 
+  got=$(cargo_json "$dir/meta.json" bench_pkgs "" | sort | tr '\n' ';')
+  [ "$got" = $'template-rs\tfoo;template-rs\ticount;' ] || { echo "selftest: bench_pkgs mismatch: '$got'" >&2; return 1; }
+
+  printf 'synthetic-map\n' >"$dir/foo-bin.map"
   hash1=$(sha256_of "$fake_bin")
   [ "${#hash1}" -eq 64 ] || { echo "selftest: bad sha256 length: '$hash1'" >&2; return 1; }
 
   got=$(timed_collect "$dir/build.jsonl" "$dir" foo "$dir/out")
   [ "$got" = "$fake_bin" ] || { echo "selftest: timed_collect mismatch: '$got'" >&2; return 1; }
+  [ -f "$dir/out/foo.map" ] || { echo "selftest: timed_collect did not collect .map from root" >&2; return 1; }
   local ext=""
   if is_windows_host; then ext=".exe"; fi
   hash2=$(sha256_of "$dir/out/foo$ext")

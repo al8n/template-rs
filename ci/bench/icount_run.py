@@ -338,6 +338,11 @@ def evaluate_results(
     }
 
 
+def md_escape(text: str) -> str:
+    """Escape GFM table cell delimiters and normalize newlines."""
+    return text.replace("\r", " ").replace("\n", " ").replace("|", "\\|")
+
+
 def render_markdown(doc: dict[str, Any]) -> str:
     meta = doc["meta"]
     eval_res = doc["evaluation"]
@@ -395,8 +400,9 @@ def render_markdown(doc: dict[str, Any]) -> str:
     for row in rows:
         cg = row["callgrind"]
         b, h, d = cg["base"], cg["head"], cg["delta"]
+        case_md = md_escape(row["case"])
         lines.append(
-            f"| `{row['case']}` | {b['Ir']:,.1f} | {h['Ir']:,.1f} | {d['Ir']:+,.1f} | "
+            f"| `{case_md}` | {b['Ir']:,.1f} | {h['Ir']:,.1f} | {d['Ir']:+,.1f} | "
             f"{cg['ir_delta_pct']:+.3f}% | {d['Dr']:+,.1f} | {d['Dw']:+,.1f} | "
             f"{d['D1mr']:+,.1f} | {d['DLmr']:+,.1f} | {d['Bc']:+,.1f} | {d['Bcm']:+,.1f} | "
             f"**{row['status']}** |"
@@ -414,8 +420,9 @@ def render_markdown(doc: dict[str, Any]) -> str:
     for row in rows:
         b = row["callgrind"]["base"]
         h = row["callgrind"]["head"]
+        case_md = md_escape(row["case"])
         lines.append(
-            f"| `{row['case']}` | {b['Dr']:,.1f} | {h['Dr']:,.1f} | "
+            f"| `{case_md}` | {b['Dr']:,.1f} | {h['Dr']:,.1f} | "
             f"{b['Dw']:,.1f} | {h['Dw']:,.1f} | {b['D1mr']:,.1f} | {h['D1mr']:,.1f} | "
             f"{b['DLmr']:,.1f} | {h['DLmr']:,.1f} | {b['Bc']:,.1f} | {h['Bc']:,.1f} | "
             f"{b['Bcm']:,.1f} | {h['Bcm']:,.1f} |"
@@ -432,8 +439,9 @@ def render_markdown(doc: dict[str, Any]) -> str:
     for row in rows:
         al = row["alloc"]
         b, h, d = al["base"], al["head"], al["delta"]
+        case_md = md_escape(row["case"])
         lines.append(
-            f"| `{row['case']}` | {b['alloc_count']:,} | {h['alloc_count']:,} | "
+            f"| `{case_md}` | {b['alloc_count']:,} | {h['alloc_count']:,} | "
             f"{d['alloc_count']:+,} | {b['alloc_bytes']:,} | {h['alloc_bytes']:,} | "
             f"{d['alloc_bytes']:+,} | {b['peak_bytes']:,} | {h['peak_bytes']:,} | "
             f"{d['peak_bytes']:+,} | **{row['status']}** |"
@@ -725,6 +733,68 @@ def build_icount_binary(
     return exe
 
 
+def probe_base_protocol(cmd_prefix: list[str]) -> str | None:
+    """Check whether a base `icount` binary speaks the scaffold CLI protocol.
+
+    Returns `None` when compliant, or a short reason string when the binary uses
+    an older pre-scaffold CLI (exit code 2 on flags/positional args, missing
+    `<case> <iters>` confirmation line, or non-scaffold `--alloc` output) so the
+    caller can fall back to `--self`. Raises `IcountError` (fail-closed) on real
+    invariant/checksum failures (exit code 1) or crash signals (`< 0` / `>= 128`).
+    """
+    for flag_args in (["--check"], ["--alloc", "--check"]):
+        proc = subprocess.run([*cmd_prefix, *flag_args], capture_output=True, text=True)
+        if proc.returncode == 0:
+            continue
+        if proc.returncode == 2:
+            return f"base icount rejected `{' '.join(flag_args)}` with usage exit 2"
+        raise IcountError(
+            f"`base` `{' '.join(flag_args)}` failed ({proc.returncode}): "
+            f"{(proc.stderr or proc.stdout).strip()}"
+        )
+
+    list_proc = subprocess.run([*cmd_prefix, "--list"], capture_output=True, text=True)
+    if list_proc.returncode == 2:
+        return "base icount rejected `--list` with usage exit 2"
+    if list_proc.returncode != 0:
+        raise IcountError(
+            f"`base` `--list` failed ({list_proc.returncode}): "
+            f"{(list_proc.stderr or list_proc.stdout).strip()}"
+        )
+    rows = [ln.strip() for ln in list_proc.stdout.splitlines() if ln.strip()]
+    if not rows:
+        raise IcountError("`base` `--list` returned zero cases")
+
+    first_case = rows[0]
+    pos_proc = subprocess.run([*cmd_prefix, first_case, "000001"], capture_output=True, text=True)
+    if pos_proc.returncode == 2:
+        return "base icount rejected positional `<case> <iters>` with usage exit 2"
+    if pos_proc.returncode != 0:
+        raise IcountError(
+            f"`base` `{first_case} 000001` failed ({pos_proc.returncode}): "
+            f"{(pos_proc.stderr or pos_proc.stdout).strip()}"
+        )
+    out_lines = [ln.strip() for ln in pos_proc.stdout.splitlines() if ln.strip()]
+    parts = out_lines[-1].split() if out_lines else []
+    if len(parts) < 2 or parts[0] != first_case or not parts[1].isdigit() or int(parts[1]) != 1:
+        return "base icount did not emit `<case> <iters>` confirmation line"
+
+    alloc_proc = subprocess.run([*cmd_prefix, "--alloc"], capture_output=True, text=True)
+    if alloc_proc.returncode == 2:
+        return "base icount rejected `--alloc` with usage exit 2"
+    if alloc_proc.returncode != 0:
+        raise IcountError(
+            f"`base` `--alloc` failed ({alloc_proc.returncode}): "
+            f"{(alloc_proc.stderr or alloc_proc.stdout).strip()}"
+        )
+    try:
+        parse_alloc_json(alloc_proc.stdout, "`base` `--alloc` probe")
+    except IcountError:
+        return "base icount `--alloc` output does not match scaffold JSON schema"
+
+    return None
+
+
 def run_check_and_list(binary: str, side: str) -> list[str]:
     for check_args in (["--check"], ["--alloc", "--check"]):
         proc = subprocess.run([binary, *check_args], capture_output=True, text=True)
@@ -942,6 +1012,37 @@ def run_icount(args: argparse.Namespace) -> int:
         head_bin = os.path.join(bin_head_dir, "icount")
         shutil.copy2(base_built, base_bin)
         shutil.copy2(head_built, head_bin)
+
+        if not self_mode:
+            try:
+                incompat = probe_base_protocol([base_bin])
+            except IcountError as err:
+                die(str(err))
+            if incompat is not None:
+                fallback_reason = (
+                    f"base `{base_rev[:12]}` uses a pre-scaffold `icount` CLI ({incompat}); "
+                    "running `--self` determinism check on head"
+                )
+                print(f"::notice::icount_run: {fallback_reason}", file=sys.stderr)
+                remove_wt(base_tree)
+                shutil.rmtree(os.path.join(work_dir, "target-base"), ignore_errors=True)
+                base_rev = head_rev
+                self_mode = True
+                mode = "self-fallback"
+                add_wt(base_tree, head_rev)
+                resolve_shared_lock(head_tree, base_tree, repo_root, host_triple)
+                base_built = build_icount_binary(
+                    "base",
+                    base_tree,
+                    head_pkg,
+                    os.path.join(work_dir, "target-base"),
+                    host_triple,
+                    args.rustflags,
+                    args.cargo_features,
+                )
+                if os.path.samefile(base_built, head_built):
+                    die("base and head resolved to the exact same executable file")
+                shutil.copy2(base_built, base_bin)
 
         base_cases = run_check_and_list(base_bin, "base")
         head_cases = run_check_and_list(head_bin, "head")
@@ -1282,6 +1383,63 @@ def selftest() -> int:
         )
         expect("A/B +1 alloc fails max_alloc_count_delta=0 gate", not res_ab_alloc_bad["passed"])
 
+        # Base protocol probe checks: compliant vs legacy exit-2 / missing confirmation vs real exit-1 failure.
+        mock_ok = os.path.join(root, "mock_ok.py")
+        with open(mock_ok, "w", encoding="utf-8") as handle:
+            handle.write(
+                "import sys\n"
+                "args = sys.argv[1:]\n"
+                "if args == ['--list']: print('c1')\n"
+                "elif args in (['--check'], ['--alloc', '--check']): print('ok')\n"
+                "elif args == ['--alloc']: print('{\"cases\":{\"c1\":{\"alloc_count\":0,\"alloc_bytes\":0,\"peak_bytes\":0}}}')\n"
+                "elif len(args) == 2 and args[0] == 'c1': print(f'c1 {int(args[1]):08d} 0000000000000001')\n"
+                "else: sys.exit(2)\n"
+            )
+        expect(
+            "compliant base binary passes protocol probe",
+            probe_base_protocol([sys.executable, "-B", mock_ok]) is None,
+        )
+
+        mock_legacy_exit2 = os.path.join(root, "mock_legacy_exit2.py")
+        with open(mock_legacy_exit2, "w", encoding="utf-8") as handle:
+            handle.write(
+                "import sys\n"
+                "if '--alloc' in sys.argv[1:]: sys.exit(2)\n"
+                "print('ok')\n"
+            )
+        reason_exit2 = probe_base_protocol([sys.executable, "-B", mock_legacy_exit2])
+        expect(
+            "legacy base rejecting --alloc with exit 2 triggers --self fallback",
+            reason_exit2 is not None and "exit 2" in reason_exit2,
+            str(reason_exit2),
+        )
+
+        mock_legacy_quiet = os.path.join(root, "mock_legacy_quiet.py")
+        with open(mock_legacy_quiet, "w", encoding="utf-8") as handle:
+            handle.write(
+                "import sys\n"
+                "args = sys.argv[1:]\n"
+                "if args == ['--list']: print('c1')\n"
+                "elif args in (['--check'], ['--alloc', '--check']): print('ok')\n"
+                "elif len(args) == 2: pass\n"
+                "else: sys.exit(2)\n"
+            )
+        reason_quiet = probe_base_protocol([sys.executable, "-B", mock_legacy_quiet])
+        expect(
+            "legacy base omitting confirmation line triggers --self fallback",
+            reason_quiet is not None and "confirmation line" in reason_quiet,
+            str(reason_quiet),
+        )
+
+        mock_broken_exit1 = os.path.join(root, "mock_broken_exit1.py")
+        with open(mock_broken_exit1, "w", encoding="utf-8") as handle:
+            handle.write("import sys; sys.stderr.write('checksum mismatch\\n'); sys.exit(1)\n")
+        try:
+            probe_base_protocol([sys.executable, "-B", mock_broken_exit1])
+            expect("broken base exiting 1 fails closed", False, "unexpectedly fell back")
+        except IcountError as err:
+            expect("broken base exiting 1 fails closed", "failed (1)" in str(err), str(err))
+
         # Markdown + CSV + JSON rendering.
         doc = {
             "meta": {
@@ -1330,7 +1488,10 @@ def main() -> int:
     parser.add_argument("--base-rev", help="Base git ref/SHA to compare against")
     parser.add_argument("--head-tree", default=".", help="Path to repository checkout (default: .)")
     parser.add_argument("--work-dir", help="Scratch directory for isolated builds and dumps")
-    parser.add_argument("--package", default=os.environ.get("ICOUNT_PACKAGE", ""))
+    parser.add_argument(
+        "--package",
+        default=os.environ.get("ICOUNT_PACKAGE") or os.environ.get("BENCH_PACKAGE") or "",
+    )
     parser.add_argument("--label", default="")
     parser.add_argument("--filter", default="")
     parser.add_argument(

@@ -161,8 +161,9 @@ def summarize_matrix(
         "|---|---|---|---|---|---|---|---|" + ("---:|" if any_control else ""),
     ]
     for lbl in all_labels:
+        lbl_md = ab_compare.md_escape(lbl)
         if lbl not in discovered:
-            row = f"| `{lbl}` | {DASH} | {DASH} | {DASH} | {DASH} | {DASH} | {DASH} | **MISSING** |"
+            row = f"| `{lbl_md}` | {DASH} | {DASH} | {DASH} | {DASH} | {DASH} | {DASH} | **MISSING** |"
             if any_control:
                 row += f" {DASH} |"
             lines.append(row)
@@ -170,7 +171,8 @@ def summarize_matrix(
         m, ev = discovered[lbl]
         base_short = ev["base_rev"][:12]
         row = (
-            f"| `{lbl}` | `{m['os']}` | `{m['arch']}` | {m['cpu']} | `{m['rustc']}` | "
+            f"| `{lbl_md}` | `{ab_compare.md_escape(m['os'])}` | `{ab_compare.md_escape(m['arch'])}` | "
+            f"{ab_compare.md_escape(m['cpu'])} | `{ab_compare.md_escape(m['rustc'])}` | "
             f"`{base_short}` | `{ev['mode']}` | ok |"
         )
         if any_control:
@@ -193,16 +195,17 @@ def summarize_matrix(
     lines += ["", "### Cross-Platform Overview", ""]
     col_headers = []
     for lbl in all_labels:
+        lbl_md = ab_compare.md_escape(lbl)
         if lbl in discovered:
-            cpu = discovered[lbl][0]["cpu"]
-            col_headers.append(f"`{lbl}`<br>{cpu}")
+            cpu = ab_compare.md_escape(discovered[lbl][0]["cpu"])
+            col_headers.append(f"`{lbl_md}`<br>{cpu}")
         else:
-            col_headers.append(f"`{lbl}`<br>MISSING")
+            col_headers.append(f"`{lbl_md}`<br>MISSING")
     lines.append("| benchmark | " + " | ".join(col_headers) + " |")
     lines.append("|---|" + "|".join("---:" for _ in all_labels) + "|")
 
     for bench_id in all_bench_ids:
-        cells = [f"`{bench_id}`"]
+        cells = [f"`{ab_compare.md_escape(bench_id)}`"]
         for lbl in all_labels:
             if lbl not in discovered or bench_id not in by_plat_bench[lbl]:
                 cells.append(DASH)
